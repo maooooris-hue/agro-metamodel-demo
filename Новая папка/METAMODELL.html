@@ -1,0 +1,203 @@
+
+
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Метамодель масштабирования: cGAN для супер-разрешения</title>
+  <style>
+    body {
+      font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+      line-height: 1.6;
+      color: #333;
+      max-width: 900px;
+      margin: 0 auto;
+      padding: 20px;
+      background-color: #fafafa;
+    }
+    h1, h2 {
+      color: #2c3e50;
+    }
+    pre {
+      background-color: #2d2d2d;
+      color: #f8f8f2;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+      font-size: 14px;
+      line-height: 1.4;
+    }
+    code {
+      font-family: 'Consolas', 'Courier New', monospace;
+    }
+    .note {
+      background-color: #e3f2fd;
+      padding: 12px;
+      border-left: 4px solid #2196f3;
+      margin: 20px 0;
+    }
+    footer {
+      margin-top: 30px;
+      font-size: 0.9em;
+      color: #777;
+    }
+  </style>
+</head>
+<body>
+
+  <h1>Метамодель масштабирования для прецизионного сельского хозяйства</h1>
+
+  <p>
+    В этом примере представлена упрощённая реализация <strong>условной генеративно-состязательной сети (cGAN)</strong>,
+    вдохновлённая архитектурой <em>pix2pix</em>. Модель обучается преобразовывать синтетические
+    изображения низкого разрешения (имитация спутниковых данных) в высокодетальные изображения
+    (имитация данных с БПЛА).
+  </p>
+
+  <div class="note">
+    <strong>📌 Примечание:</strong> Поскольку реальные данные недоступны, используется генератор синтетических полей.
+    В реальном проекте входом будет мультиспектральный спутниковый патч, а выходом — псевдо-БПЛА карта с сохранением NDVI, плотности растений и структуры.
+  </div>
+
+  <h2>Пример кода на Python</h2>
+
+  <pre><code>import torch
+import torch.nn as nn
+import torch.optim as optim
+import numpy as np
+import matplotlib.pyplot as plt
+from torch.utils.data import DataLoader, Dataset
+
+
+1. Синтетический генератор данных
+
+def generate_high_res_field(size=64, plant_density=0.3):
+    Генерирует синтетическое поле высокого разрешения (64x64)
+    field = np.random.rand(size, size)
+    mask = np.random.rand(size, size) < plant_density
+    field[mask] = np.clip(field[mask] + 0.5, 0, 1)
+    return field
+
+def downsample_to_low_res(hr_field, scale=4):
+  Усредняет блоки — имитация спутника&quot
+    h, w = hr_field.shape
+    lr_h, lr_w = h // scale, w // scale
+    lr = np.zeros((lr_h, lr_w))
+    for i in range(lr_h):
+        for j in range(lr_w):
+            lr[i, j] = hr_field[i*scale:(i+1)*scale, j*scale:(j+1)*scale].mean()
+    return lr
+
+class SyntheticFieldDataset(Dataset):
+    def __init__(self, num_samples=1000, hr_size=64, lr_scale=4):
+        self.num_samples = num_samples
+        self.hr_size = hr_size
+        self.lr_scale = lr_scale
+
+    def __len__(self):
+        return self.num_samples
+
+    def __getitem__(self, idx):
+        hr = generate_high_res_field(self.hr_size)
+        lr = downsample_to_low_res(hr, self.lr_scale)
+        return torch.tensor(lr, dtype=torch.float32).unsqueeze(0), \
+               torch.tensor(hr, dtype=torch.float32).unsqueeze(0)
+
+
+!!ГЕНЕРАТОР!!
+class Generator(nn.Module):
+    def __init__(self, in_channels=1, out_channels=1):
+        super().__init__()
+        self.encoder = nn.Sequential(
+            nn.Conv2d(in_channels, 64, 4, 2, 1),
+            nn.LeakyReLU(0.2),
+            nn.Conv2d(64, 128, 4, 2, 1),
+            nn.BatchNorm2d(128),
+            nn.LeakyReLU(0.2),
+        )
+        self.decoder = nn.Sequential(
+            nn.ConvTranspose2d(128, 64, 4, 2, 1),
+            nn.BatchNorm2d(64),
+            nn.ReLU(),
+            nn.ConvTranspose2d(64, out_channels, 4, 2, 1),
+            nn.Tanh()
+        )
+
+    def forward(self, x):
+        return self.decoder(self.encoder(x))
+
+
+ !!ДИСКРИМИНАТОР (PatchGAN)!!
+
+class Discriminator(nn.Module):
+    def __init__(self, in_channels=2):
+        super().__init__()
+        self.model = nn.Sequential(
+            nn.Conv2d(in_channels, 64, 4, 2, 1),
+            nn.LeakyReLU(0.2),
+            nn.Conv2d(64, 128, 4, 2, 1),
+            nn.BatchNorm2d(128),
+            nn.LeakyReLU(0.2),
+            nn.Conv2d(128, 1, 4, 2, 1),
+            nn.Sigmoid()
+        )
+    def forward(self, x, y):
+        return self.model(torch.cat([x, y], dim=1))
+
+
+!!ОБУЧЕНИЕ!!
+
+def train_step(gen, disc, loader, gen_opt, disc_opt, criterion, device):
+    gen.train(); disc.train()
+    for lr, hr in loader:
+        lr, hr = lr.to(device), hr.to(device)
+        # Discriminator
+        disc_opt.zero_grad()
+        fake_hr = gen(lr)
+        real_loss = criterion(disc(lr, hr), torch.ones_like(disc(lr, hr)))
+        fake_loss = criterion(disc(lr, fake_hr.detach()), torch.zeros_like(disc(lr, fake_hr.detach())))
+        d_loss = real_loss + fake_loss
+        d_loss.backward(); disc_opt.step()
+        # Generator
+        gen_opt.zero_grad()
+        g_loss = criterion(disc(lr, fake_hr), torch.ones_like(disc(lr, fake_hr))) + 100 * nn.L1Loss()(fake_hr, hr)
+        g_loss.backward(); gen_opt.step()
+    return g_loss.item(), d_loss.item()
+
+
+!!ЗАПУСК!!
+
+if __name__ == &quot;__main__&quot;:
+    device = torch.device(&quot;cuda&quot; if torch.cuda.is_available() else &quot;cpu&quot;)
+    dataset = SyntheticFieldDataset(500, 64, 4)
+    loader = DataLoader(dataset, batch_size=16, shuffle=True)
+
+    gen = Generator().to(device)
+    disc = Discriminator().to(device)
+    gen_opt = optim.Adam(gen.parameters(), lr=0.0002, betas=(0.5, 0.999))
+    disc_opt = optim.Adam(disc.parameters(), lr=0.0002, betas=(0.5, 0.999))
+    criterion = nn.BCELoss()
+
+    for epoch in range(10):
+        g_loss, d_loss = train_step(gen, disc, loader, gen_opt, disc_opt, criterion, device)
+        print(f&quot;Epoch {epoch+1}, G: {g_loss:.4f}, D: {d_loss:.4f}&quot;)
+
+!!ВИЗУАЛИЗАЦИЯ!!
+    gen.eval()
+    with torch.no_grad():
+        lr, hr = next(iter(loader))
+        lr, hr = lr[:1].to(device), hr[:1].to(device)
+        fake_hr = gen(lr)
+        fig, ax = plt.subplots(1, 3, figsize=(12, 4))
+        ax[0].imshow(lr.cpu().squeeze(), cmap='Greens'); ax[0].set_title(&quot;Спутник (LR)&quot;)
+        ax[1].imshow(fake_hr.cpu().squeeze(), cmap='Greens'); ax[1].set_title(&quot;Метамодель → Псевдо-БПЛА&quot;)
+        ax[2].imshow(hr.cpu().squeeze(), cmap='Greens'); ax[2].set_title(&quot;Истина (БПЛА)&quot;)
+        for a in ax: a.axis('off')
+        plt.show()
+</code></pre>
+  <footer>
+    &copy; 2025 Исследовательский проект по метамодели масштабирования в точном земледелии
+  </footer>
+</body>
+</html>
